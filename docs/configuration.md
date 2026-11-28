@@ -45,4 +45,8 @@ Extra MCP servers are configured under `extra_mcp_servers` with a `command`, str
 
 Rotation retains a small number of previous logs. Live Blender uses an independent bounded log helper, and transient diagnostic locks do not terminate a useful job. Dropped output byte counts are retained where possible. Large tool responses are preserved under task-local `ContextArchive/ToolResults` with an explicit pointer in the active conversation. Browser scratch is reclaimed only with matching ownership receipts and confirmed-dead owners. Browser transfer monitoring can briefly overshoot its limit before cancellation. Shell commands and third-party programs do not inherit file-tool backups or download limits. Outputs, completed downloads, context archives, and old tasks remain on disk for recovery; there is **no total storage quota**. Check free space and remove old task folders when no longer needed.
 
+## Scheduler (experimental, off by default)
+
+An optional `scheduler` object enables the durable job registry in `data/State/scheduler.sqlite3`. It is not in `config.example.json`, and leaving it out keeps the single-agent behavior unchanged. When enabled, each legacy task session holds an exclusive PC-input lease in that database. Parallel model work is not available yet. See [scheduler](scheduler.md) for the settings, policies and current limits.
+
 The interface uses loopback `ui_port: 8765`; select another port if occupied. The browser defaults to installed Chrome; `browser_channel: "msedge"` selects Edge. See [Blender setup](blender.md) for `blender_exe`, the optional live bridge, and `blender_port`.

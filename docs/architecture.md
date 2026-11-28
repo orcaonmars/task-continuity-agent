@@ -30,6 +30,10 @@ Clearly identified source files are excluded from output inference, and direct n
 
 For Python work, `run_python` passes the script and argument list directly to the installed Python environment through the job runner. Paths containing spaces and shell metacharacters remain literal. General commands continue to use `shell`.
 
+## Scheduler (opt-in)
+
+`scheduler.py` is a durable SQLite job registry with idempotent submission, a dependency graph, leases with heartbeats, stale-lease recovery, provider-aware adaptive concurrency, and a resource-claim policy. Shared PC input is always exclusive, and jobs without a confined workspace run alone. When `scheduler.enabled` is set, the supervisor holds an exclusive lease for each legacy actor session. It is disabled by default, and parallel model work is not wired in yet. See [scheduler](scheduler.md).
+
 ## Capability groups
 
 Core tools are always available. Web, desktop, media, Blender, and external MCP tools are opt-in groups. This keeps tool-schema/context overhead bounded for smaller local models and prevents Blender-specific machinery from polluting unrelated work.

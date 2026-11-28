@@ -41,6 +41,7 @@ from acceptance import initialize_contract, validate_completion
 from runtime_policy import artifact_snapshot
 from work_tools import owned_job_pids, stop_task_jobs
 from recovery import repair_stalled_state
+import scheduler
 
 PORT = int(settings().get("ui_port", 8765))
 ORIGIN = f"http://127.0.0.1:{PORT}"
@@ -467,10 +468,39 @@ def recover_orphan(meta):
         pass
 
 
+def acquire_pc_lease(task):
+    """Opt-in (``scheduler.enabled``): hold the durable exclusive PC-input lease.
+
+    Returns None when the scheduler is disabled (the default, unchanged legacy
+    behavior) or when Stop interrupts the wait. The legacy actor is unconfined, so
+    its lease also excludes every scheduler job for the actor session's lifetime.
+    """
+    lease = scheduler.legacy_lease_from_settings(
+        settings(),
+        DATA_ROOT,
+        task.name,
+        lambda: float((read_json(task / "task.json", {}) or {}).get("deadline", 0)),
+        notify=lambda text: log(task, "system", text),
+    )
+    if lease is None:
+        return None
+    if lease.acquire(STOP):
+        return lease
+    if STOP.is_set():
+        return None
+    holders = ", ".join(f"{job['kind']} {job['id']}" for job in lease.holder()[:3])
+    raise RuntimeError(
+        "The shared PC input lease is held by another scheduler job"
+        + (f" ({holders})" if holders else "")
+        + ". Wait for it to finish or cancel it, then resume."
+    )
+
+
 def worker(task):
     global ACTIVE, PROC
 
     keep_awake(True)
+    pc_lease = None
     worker_failures = 0
     model_wait_failures = 0
     rounds = 0
@@ -517,6 +547,7 @@ def worker(task):
             initialize_contract(task, meta["objective"])
 
         recover_orphan(meta)
+        pc_lease = acquire_pc_lease(task)
         save_meta(task, status="running", worker_pid=None)
 
         while not STOP.is_set():
@@ -937,6 +968,12 @@ def worker(task):
             "time_limit",
         ):
             stop_task_jobs(task)
+        if pc_lease is not None:
+            # Release before ACTIVE clears so a queued follow-up can re-acquire it.
+            try:
+                pc_lease.release((read_json(task / "task.json", {}) or {}).get("status"))
+            except Exception as error:
+                log(task, "system", f"Scheduler lease release failed (it will expire): {error}")
         keep_awake(False)
         PROC = None
         with LOCK:

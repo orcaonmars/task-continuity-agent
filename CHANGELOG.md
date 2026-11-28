@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add an opt-in durable scheduler foundation (`app/scheduler.py`). It is an SQLite registry with idempotency keys, a validated dependency graph, priority, atomic leases with heartbeats, stale-lease recovery, durable attempt records, cooperative cancellation, and database-enforced immutable deadlines.
+- Classify failures as transient, rate-limited, authentication, credit or permanent. Honor Retry-After, back off exponentially with jitter, and apply retry ceilings. Store provider cooldowns and blocks persistently, and adapt each provider's concurrency within its configured ceiling. Credential and account-pool settings are rejected.
+- Add resource-claim policy. Shared PC input, the browser profile and the live Blender bridge are always exclusive. Unconfined jobs run alone. Repository and file write conflicts are hierarchical. A bounded dispatcher uses a fail-closed resource guard and timer-driven waiting.
+- When `scheduler.enabled` is true, the supervisor holds an exclusive PC lease for each legacy actor session. It is disabled by default, and the single-agent behavior is unchanged. Parallel model work is not wired in yet; see `docs/scheduler.md`.
+- Add `tests/test_scheduler.py`.
+
 ## 1.0.3 — 2026-11-08
 
 - Preserve final instructions when presenting a long task to the model; keep the complete brief available on disk.
