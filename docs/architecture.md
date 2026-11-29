@@ -32,7 +32,11 @@ For Python work, `run_python` passes the script and argument list directly to th
 
 ## Scheduler (opt-in)
 
-`scheduler.py` is a durable SQLite job registry with idempotent submission, a dependency graph, leases with heartbeats, stale-lease recovery, provider-aware adaptive concurrency, and a resource-claim policy. Shared PC input is always exclusive, and jobs without a confined workspace run alone. When `scheduler.enabled` is set, the supervisor holds an exclusive lease for each legacy actor session. It is disabled by default, and parallel model work is not wired in yet. See [scheduler](scheduler.md).
+`scheduler.py` is a durable SQLite job registry with idempotent submission, a dependency graph, leases with heartbeats, stale-lease recovery, provider-aware adaptive concurrency, and a resource-claim policy. Shared PC input is always exclusive, and jobs without a confined workspace run alone. When `scheduler.enabled` is set, the supervisor holds an exclusive lease for each legacy actor session. It is disabled by default. See [scheduler](scheduler.md).
+
+## Parallel runs (opt-in)
+
+`supervision.py` hosts the scheduler's dispatcher when `scheduler.multi_agent.enabled` is also set. A run splits one objective across planner, worker and independent reviewer jobs, optionally using an explicit backlog and bounded repair cycles. A deterministic finalize job rechecks reported artifact hashes and writes a report. Workers have file tools only. Their file authority is derived from the claims granted to their lease: a private folder, plus a target folder that is either shared read-only or exclusively writable. Every model-using job counts against the provider's concurrency ceiling. The desktop actor still runs alone under `ACTIVE`. See [parallel runs](multi-agent.md).
 
 ## Capability groups
 

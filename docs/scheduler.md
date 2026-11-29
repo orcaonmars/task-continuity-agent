@@ -1,8 +1,8 @@
-# Durable scheduler (phase 1, opt-in)
+# Durable scheduler (opt-in)
 
 `app/scheduler.py` is the foundation for running more than one job safely. It is **off by default**. With it off, the supervisor behaves exactly as before: one legacy actor at a time, guarded by `agent.ACTIVE`.
 
-Phase 1 delivers the durable queue, policies, a dispatcher and one real integration: the legacy actor's exclusive PC lease. It does **not** yet run model-driven work in parallel. See [what is not done yet](#not-done-yet).
+Phase 1 delivered the durable queue, policies, a dispatcher and the legacy actor's exclusive PC lease. Phase 2 hosts the dispatcher in the supervisor and runs planner, worker and reviewer jobs on it when `scheduler.multi_agent.enabled` is also set. See [parallel runs](multi-agent.md).
 
 ## Enabling
 
@@ -24,7 +24,7 @@ Add an optional `scheduler` object to `data/config.json`. It is not part of `DEF
 }
 ```
 
-Unknown keys are rejected. Credential or account fields (`api_key`, `keys`, `accounts`, `token`, and similar) are also rejected. The scheduler never holds credentials. The configured `provider` is added automatically with `max_concurrency: 1`. `heartbeat_seconds` must be at most half of `lease_seconds`.
+An optional `multi_agent` object enables parallel runs; see [parallel runs](multi-agent.md) for its keys. Unknown keys are rejected. Credential or account fields (`api_key`, `keys`, `accounts`, `token`, and similar) are also rejected. The scheduler never holds credentials. The configured `provider` is added automatically with `max_concurrency: 1`. `heartbeat_seconds` must be at most half of `lease_seconds`.
 
 When enabled, the supervisor uses `data/State/scheduler.sqlite3`, an SQLite database in WAL mode with `synchronous=FULL`.
 
@@ -80,6 +80,8 @@ Each job's claims are derived by `effective_claims(workspace, resources, capabil
 
 Two claims conflict when their keys overlap and either one is exclusive. If the highest-priority waiting job needs `*` and is blocked only by conflicts, lower-priority work is not admitted (drain), so an unconfined job cannot be starved.
 
+The same applies when such a job could start now but belongs to another worker. A dispatcher that filters by kind stops at it rather than taking lower-priority work. Otherwise the dispatcher, which is woken as soon as a job finishes, could always beat the legacy actor, which polls for its own job every 2 seconds. A worker that names its own jobs (`job_ids`) is not held back this way. Queued legacy jobs left by an exited supervisor are cancelled when the supervisor starts (`cancel_queued`), and a failed `acquire()` cancels its own queued job.
+
 **Confinement is a declaration, not a sandbox.** An executor must keep its writes inside its workspace and declared resources.
 
 ## Dispatcher and resource guard
@@ -97,24 +99,29 @@ Two claims conflict when their keys overlap and either one is exclusive. If the 
 When the scheduler is enabled, `agent.worker()` calls `agent.acquire_pc_lease(task)` before the first actor pass:
 
 - It submits a `legacy_actor` job (unconfined, with `desktop`/`web`/`blender` claims, priority 1000, `max_attempts=1`, deadline taken from `task.json`) and leases it.
-- If another scheduler job holds the PC, it waits up to `2 × lease_seconds + 5` seconds; Stop ends the wait. If the lease still isn't free, the task is marked `blocked` with a message naming the holder.
+- If another scheduler job holds the PC, it waits up to `2 × lease_seconds + 5` seconds; Stop ends the wait. With parallel runs enabled, the wait is `job_timeout_seconds + 2 × lease_seconds + 5`, because a waiting lease drains the dispatcher and each running job is bounded by its timeout. If the lease still isn't free, the task is marked `blocked` with a message naming the holder.
 - A background heartbeat keeps the lease. After a lost lease (for example after sleep), the heartbeat re-acquires it. When a resume extends the task deadline, it supersedes the job atomically.
 - The lease is released in the worker's `finally` block, before `ACTIVE` is cleared. The job's result records the final task status.
 
-## Interfaces for phase 2
+## Phase 2 integration
 
-Phase 2 must provide the following before scheduler jobs can do real model or tool work:
+These are implemented in `supervision.py` and `agent.py`. See [parallel runs](multi-agent.md) for details.
 
-- **Executor registration**: a mapping from job kind to an executor. For example, a confined `run_python`/`shell` job executor that wraps `work_tools.start_job` with `cwd=workspace`, and a model-step executor that calls the actor's prediction with the job's `provider`. Each executor must poll `context.should_stop()` between steps.
-- **Failure reporting**: the actor raises `RuntimeError("Local model HTTP <status>: …")`. `classify_exception` already parses this format. Executors that have the HTTP response should pass `status_code` and `headers` (the `error.response` attribute) so that Retry-After is honored exactly.
-- **Supervisor hosting**: run one `Dispatcher` thread in `agent.main()` when enabled, with `ResourceGuard.from_config(cfg, disk_path=DATA_ROOT)`. Call `dispatcher.shutdown()` on exit.
-- **Admin surface**: authenticated UI or API routes for `list_jobs`, `cancel`, `provider_status` and `clear_provider_block`. These are not implemented.
+- **Executor registration**: planner, worker, reviewer and finalize executors (`agent_plan`, `agent_execute`, `agent_review`, `agent_finalize`). They check stop signals before every model step and file write. Executors with shell or command access were deliberately not added, because a command cannot be confined to a workspace.
+- **Failure reporting**: worker HTTP errors carry `response.status_code` and `headers`, so Retry-After and auth/credit blocks are classified exactly.
+- **Supervisor hosting**: `agent.main()` starts one dispatcher thread with `ResourceGuard.from_config(cfg, disk_path=DATA_ROOT)` when both opt-ins are set. It shuts the dispatcher down on exit.
+- **Per-job stop**: `Dispatcher.interrupt(job_id)` delivers a cancellation to a running job at once instead of on the next heartbeat.
+- **Admin surface**: authenticated routes and the **Parallel runs** panel use `job_summaries`, `cancel`, `provider_statuses`, `state_counts` and `clear_provider_block`.
 - **Retention**: terminal rows are kept indefinitely. Pruning old jobs, `job_deps` and `attempts` together is future work.
 
 ## Not done yet
 
-- No parallel model work runs yet. The only live scheduler job is the legacy actor's PC lease, which serializes it against future scheduler jobs. Concurrency between legacy actors is unchanged: there is still one `ACTIVE`.
-- A lost lease cannot stop a legacy actor mid-action. The adapter re-acquires the lease and logs the loss. In phase 1 no other component claims `pc:input`, so nothing can actually take over the PC in that window.
+- There is still one legacy desktop actor (`ACTIVE`). Parallel runs never overlap it, and their workers have no command or desktop tools.
+- A lost lease cannot stop a legacy actor mid-action. The adapter re-acquires the lease and logs the loss. Parallel jobs never claim `pc:input`, so nothing can take over the PC in that window.
 - Python threads cannot be killed safely. An executor that does not cooperate keeps running after cancellation or lease loss.
 - Lease expiry uses wall-clock time, so a large system clock jump can make leases expire early or late.
 - The resource guard samples the whole machine, not per-job usage.
+
+## Phase 3 supervision
+
+Parallel runs can now use an explicit bounded backlog, deterministic review receipts, optional bounded repair cycles, and provider-reported response metrics. Backlog dependencies admit work in windows so other runs can use slots; there is no invented replenishment. Skipped or deterministic jobs do not increase the provider concurrency limit. See [parallel runs](multi-agent.md) for configuration, supported APIs and limitations. Code execution, committing and publishing are not performed by worker jobs.

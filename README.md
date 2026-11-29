@@ -1,5 +1,7 @@
 # Task Continuity Agent
 
+> **2.0 release candidate:** This branch introduces the optional durable multi-agent supervisor. The previous single-agent mode remains the default. See [parallel runs](docs/multi-agent.md), [scheduler](docs/scheduler.md) and [release status](RELEASE-STATUS.md). Download this candidate from [its branch ZIP](https://github.com/orcaonmars/task-continuity-agent/archive/refs/heads/tca/multi-agent-supervisor-20261127.zip). The main-branch download below remains the stable source.
+
 [![Validate](https://github.com/orcaonmars/task-continuity-agent/actions/workflows/validate.yml/badge.svg)](https://github.com/orcaonmars/task-continuity-agent/actions/workflows/validate.yml)
 
 I made this because I wanted something for longer local AI tasks, including overnight work, without having to keep checking on everything. Figured other people might want something similar.
@@ -65,6 +67,7 @@ This runs with your Windows account's permissions; it isn't a sandbox. Keep back
 - [Model settings and optional tools](docs/configuration.md)
 - [Blender setup](docs/blender.md)
 - [How recovery and background jobs work](docs/architecture.md)
+- [Experimental parallel runs: planner, workers and reviewer, off by default](docs/multi-agent.md)
 - [Roadmap](docs/roadmap.md) and [contributing](CONTRIBUTING.md)
 
 Python 3.11+ is required; the launcher can install it when needed. Screenshot or render review needs an image-capable model. Chrome or Edge, ffmpeg, Blender, and extra integrations are only needed for the features that use them.

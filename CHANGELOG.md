@@ -1,12 +1,25 @@
 # Changelog
 
-## Unreleased
+## 2.0.0-rc.1 — 2026-11-28 (release candidate)
 
 - Add an opt-in durable scheduler foundation (`app/scheduler.py`). It is an SQLite registry with idempotency keys, a validated dependency graph, priority, atomic leases with heartbeats, stale-lease recovery, durable attempt records, cooperative cancellation, and database-enforced immutable deadlines.
 - Classify failures as transient, rate-limited, authentication, credit or permanent. Honor Retry-After, back off exponentially with jitter, and apply retry ceilings. Store provider cooldowns and blocks persistently, and adapt each provider's concurrency within its configured ceiling. Credential and account-pool settings are rejected.
 - Add resource-claim policy. Shared PC input, the browser profile and the live Blender bridge are always exclusive. Unconfined jobs run alone. Repository and file write conflicts are hierarchical. A bounded dispatcher uses a fail-closed resource guard and timer-driven waiting.
 - When `scheduler.enabled` is true, the supervisor holds an exclusive PC lease for each legacy actor session. It is disabled by default, and the single-agent behavior is unchanged. Parallel model work is not wired in yet; see `docs/scheduler.md`.
 - Add `tests/test_scheduler.py`.
+- Phase 2: add opt-in parallel runs (`app/supervision.py`, `scheduler.multi_agent.enabled`).
+  - Planner, worker, independent reviewer and finalize roles run as dependency-ordered scheduler jobs.
+  - Workers have file tools only, never desktop, browser, web, Blender, command or extra-server access.
+  - File authority is derived from each lease's granted claims under the `isolated`, `read_only` or `exclusive_write` workspace policy. Target folders cannot overlap the agent, its data or Windows. `.git` is never writable, and overwritten target files are backed up first.
+  - Model plans that request tools, paths, providers, limits or other authority are rejected. Duplicate subtasks are merged, saved plans replay idempotently, and identical active runs are deduplicated.
+  - Each job can be stopped on its own, immediately, and has its own timeout. In-flight model requests are aborted, and the provider slot is held until the request ends.
+  - Restarted supervisors recover jobs whose owner exited.
+- Add a working **Parallel runs** panel (start, health, provider status and blocks, per-run and per-job stop) and authenticated `/api/supervisor` routes.
+- Keep exclusive desktop control. A waiting desktop lease now reserves the PC against kind-filtered dispatchers, which prevents starvation. Stale queued desktop leases are cleared at startup, and the desktop wait covers the longest parallel job. `ACTIVE` is unchanged.
+- Add `tests/test_supervision.py` and interface checks for the panel.
+- Phase 3: add explicit bounded backlogs, optional repair and fresh review rounds, deterministic artifact receipts with stale-output rejection, provider-reported usage with unknown-field handling, and progress/acceptance metrics in reports and the interface.
+- Fix Windows cancellation of stalled HTTP headers and body reads without shortening valid slow model responses. Keep provider concurrency accounting from increasing on skipped model jobs.
+- Add regression coverage for backlog fairness, outage recovery, repair limits, restart and cancellation, duplicate submissions, stale artifacts, and partial token reports.
 
 ## 1.0.3 — 2026-11-08
 

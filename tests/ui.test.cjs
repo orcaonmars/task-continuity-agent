@@ -494,6 +494,144 @@ test('unchanged polls retain task and output nodes and hide internal test tasks'
   assert.equal(ui.elements.get('outputs').children[0], output);
 });
 
+const RUNS = {
+  enabled: true,
+  health: {dispatcher_alive: true, running: 1, queued: 2, max_parallel: 2, desktop_lease_held: true},
+  providers: [{name: 'lmstudio', allowed: true, max_concurrency: 2, current_limit: 1,
+    cooldown_seconds: 0, blocked: 'auth: invalid api key'}],
+  runs: [{
+    id: 'r1', objective: 'Parallel goal', status: 'running', policy: 'read_only',
+    target: 'C:\\project', mode: 'plan', review: true, report: null,
+    jobs: [
+      {id: 'r1.plan', role: 'planner', title: 'Plan subtasks', state: 'succeeded', attempts: 1, max_attempts: 5},
+      {id: 'r1.t01', role: 'worker', sid: 't01', title: 'First', state: 'running', attempts: 1,
+        max_attempts: 5, cancel_requested: false},
+      {id: 'r1.t01.review', role: 'reviewer', sid: 't01', title: 'First', state: 'blocked', attempts: 0,
+        max_attempts: 5, error: 'A dependency did not succeed.'},
+    ],
+  }],
+};
+
+test('parallel runs stay hidden unless the supervisor reports them enabled', async () => {
+  const ui = environment();
+  await tick();
+  assert.equal(ui.elements.get('runs-panel').hidden, true);
+});
+
+test('parallel run status shows health, providers and job controls that post real cancels', async () => {
+  const posts = [];
+  const ui = environment({fetch: async (url, options) => {
+    if (options.method === 'POST') {
+      posts.push([url, JSON.parse(options.body)]);
+      return response({ok: true});
+    }
+    if (url === '/api/supervisor') return response(RUNS);
+    return idleResponse(url);
+  }});
+  await tick();
+  assert.equal(ui.elements.get('runs-panel').hidden, false);
+  assert.match(ui.elements.get('runs-health').textContent, /1 running · 2 queued · up to 2 at once/);
+  assert.match(ui.elements.get('runs-health').textContent, /exclusive PC control/);
+  assert.match(ui.elements.get('runs-summary').textContent, /1 active/);
+  assert.match(ui.elements.get('runs-providers').children[0].textContent, /1 of 2 concurrent · blocked: auth/);
+
+  const run = ui.elements.get('runs-list').children[0];
+  const head = run.children[0];
+  assert.equal(head.children[1].textContent, 'running');
+  const rows = run.children.slice(2);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].children.length, 2); // a finished planner has no Stop control
+  assert.match(rows[2].children[2].textContent, /dependency did not succeed/);
+  assert.equal(rows[2].children.length, 3); // a blocked job cannot be stopped again
+
+  const stop = rows[1].children.at(-1);
+  assert.equal(stop.textContent, 'Stop');
+  await stop.onclick();
+  assert.deepEqual(posts.at(-1), ['/api/supervisor/cancel', {job_id: 'r1.t01'}]);
+  await head.children[2].onclick();
+  assert.deepEqual(posts.at(-1), ['/api/supervisor/cancel', {run_id: 'r1'}]);
+  await ui.elements.get('runs-providers').children[1].onclick();
+  assert.deepEqual(posts.at(-1), ['/api/supervisor/clear-provider', {provider: 'lmstudio'}]);
+});
+
+test('parallel run metrics show progress, acceptance and only provider-reported tokens', async () => {
+  const run = {
+    ...RUNS.runs[0], status: 'needs_attention', mode: 'backlog', repair_cycles: 1,
+    progress: {jobs: 5, finished: 5, accepted: 1, rejected: 1, stale_reviews: 1, duplicate_submissions: 2},
+    usage: {requests: 4, requests_with_usage: 3, total_tokens: 120, complete: false},
+    jobs: [
+      {id: 'r1.t01.fix1', role: 'repairer', sid: 't01', title: 'First', state: 'succeeded', attempts: 1,
+        max_attempts: 5, skipped: true, result_status: 'skipped'},
+      {id: 'r1.t02.review', role: 'reviewer', sid: 't02', title: 'Second', state: 'succeeded', attempts: 1,
+        max_attempts: 5, passed: false, deterministic: true},
+    ],
+  };
+  const unreported = {...run, id: 'r2', usage: {requests: 2, requests_with_usage: 0, total_tokens: null}};
+  const ui = environment({fetch: async (url) => (
+    url === '/api/supervisor' ? response({...RUNS, runs: [run, unreported]}) : idleResponse(url))});
+  await tick();
+  const [first, second] = ui.elements.get('runs-list').children;
+  const meta = first.children[1].textContent;
+  assert.match(meta, /explicit backlog/);
+  assert.match(meta, /up to 1 repair cycle/);
+  assert.match(meta, /5 of 5 jobs finished/);
+  assert.match(meta, /1 accepted · 1 not accepted/);
+  assert.match(meta, /1 stale review/);
+  assert.match(meta, /2 duplicate submission/);
+  assert.match(meta, /4 model request\(s\) · 120 tokens \(partial\)/);
+  assert.match(second.children[1].textContent, /tokens not reported/);
+  const rows = first.children.slice(2);
+  assert.match(rows[0].children[1].textContent, /skipped \(no repair needed\)/);
+  assert.match(rows[1].children[1].textContent, /not passed \(file check\)/);
+});
+
+test('starting a parallel run posts the chosen policy and keeps the objective after a refusal', async () => {
+  const posts = [];
+  let refuse = true;
+  const ui = environment({fetch: async (url, options) => {
+    if (url === '/api/supervisor/start') {
+      posts.push(JSON.parse(options.body));
+      return refuse
+        ? response({error: 'The read_only policy needs an existing target folder.'}, 400)
+        : response({run_id: 'r2', deduplicated: false, status: 'queued'});
+    }
+    if (url === '/api/supervisor') return response({...RUNS, runs: []});
+    return idleResponse(url);
+  }});
+  await tick();
+  assert.match(ui.elements.get('runs-list').children[0].textContent, /No parallel runs yet/);
+  ui.elements.get('run-objective').value = 'Summarize the project';
+  ui.elements.get('run-target').value = '';
+  ui.elements.get('run-policy').value = 'read_only';
+  ui.elements.get('run-mode').value = 'plan';
+  ui.elements.get('run-review').checked = true;
+  ui.elements.get('run-hours').value = '2';
+  await ui.run('startRun()');
+  assert.match(ui.elements.get('run-message').textContent, /needs an existing target/);
+  assert.equal(ui.elements.get('run-objective').value, 'Summarize the project');
+  assert.equal(ui.elements.get('run-start').disabled, false);
+
+  refuse = false;
+  ui.elements.get('run-target').value = ' C:\\project ';
+  await ui.run('startRun()');
+  assert.deepEqual(posts.at(-1), {
+    objective: 'Summarize the project', target: 'C:\\project', policy: 'read_only',
+    mode: 'plan', review: true, hours: 2,
+  });
+  assert.equal(ui.elements.get('run-objective').value, '');
+  assert.equal(ui.elements.get('run-message').textContent, 'Parallel run started.');
+
+  ui.elements.get('run-objective').value = 'Another goal';
+  ui.elements.get('run-hours').value = '100';
+  await ui.run('startRun()');
+  assert.match(ui.elements.get('run-message').textContent, /0.1 to 72/);
+  ui.elements.get('run-objective').value = '   ';
+  ui.elements.get('run-hours').value = '1';
+  await ui.run('startRun()');
+  assert.match(ui.elements.get('run-message').textContent, /Describe the objective/);
+  assert.equal(posts.length, 2);
+});
+
 test('long histories have bounded DOM size and event text remains literal', async () => {
   const history = Array.from({length: 1200}, (_, index) => ({role:'assistant',text:'Entry ' + index}));
   history.at(-1).text = '<img src=x onerror=alert(1)>';

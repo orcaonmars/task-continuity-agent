@@ -42,13 +42,18 @@ from runtime_policy import artifact_snapshot
 from work_tools import owned_job_pids, stop_task_jobs
 from recovery import repair_stalled_state
 import scheduler
+import supervision
 
 PORT = int(settings().get("ui_port", 8765))
 ORIGIN = f"http://127.0.0.1:{PORT}"
 TOKEN = secrets.token_urlsafe(32)
 LOCK = threading.RLock()
+# ACTIVE/PROC/STOP/WAKE/STEER describe the single legacy desktop actor. Parallel
+# runs never use them: each scheduler job has its own context (supervision.py).
 ACTIVE = None
 PROC = None
+SUPERVISOR = None
+SUPERVISOR_ERROR = ""
 STOP = threading.Event()
 WAKE = threading.Event()
 WAKE.set()
@@ -484,7 +489,15 @@ def acquire_pc_lease(task):
     )
     if lease is None:
         return None
-    if lease.acquire(STOP):
+    wait = None
+    sc = scheduler.scheduler_config(settings())
+    if sc and sc["multi_agent"]["enabled"]:
+        # A waiting desktop lease stops new parallel jobs from being admitted, and
+        # each running one ends within job_timeout_seconds, so this wait is bounded.
+        wait = sc["multi_agent"]["job_timeout_seconds"] + 2 * sc["lease_seconds"] + 5
+    if lease.holder():
+        log(task, "system", "Waiting for running parallel jobs to finish before taking exclusive PC control.")
+    if lease.acquire(STOP, wait_seconds=wait):
         return lease
     if STOP.is_set():
         return None
@@ -1077,6 +1090,8 @@ def connection_settings():
 def save_connection(data):
     if ACTIVE:
         raise ValueError("Stop or finish the current task before changing the model connection.")
+    if SUPERVISOR is not None and SUPERVISOR.busy():
+        raise ValueError("Wait for or cancel active parallel runs before changing the model connection.")
     fields = {"provider", "api_base", "preferred_model"}
     if set(data) != fields or any(not isinstance(data[name], str) for name in fields):
         raise ValueError("Provide the server type, address, and optional model name as text.")
@@ -1085,6 +1100,85 @@ def save_connection(data):
     cfg = validate_settings(cfg)
     atomic_json(CONFIG, cfg)
     return {name: cfg[name] for name in fields}
+
+
+def start_supervisor():
+    """Opt-in host for parallel runs (``scheduler.enabled`` and
+    ``scheduler.multi_agent.enabled``). Errors disable only parallel runs."""
+    global SUPERVISOR, SUPERVISOR_ERROR
+    try:
+        cfg = settings()
+        sc = scheduler.scheduler_config(cfg)
+        if sc is None:
+            return None
+        store = scheduler.JobStore(scheduler.database_path(DATA_ROOT), config=sc)
+        # This process has not requested a PC lease yet. A queued legacy lease
+        # belongs to an exited supervisor and would otherwise reserve the PC.
+        store.cancel_queued(
+            scheduler.LEGACY_KIND, "A previous supervisor exited before this PC lease was granted."
+        )
+        if not sc["multi_agent"]["enabled"]:
+            return None
+        SUPERVISOR = supervision.Supervisor(
+            store,
+            DATA_ROOT,
+            sc,
+            client=supervision.OpenAICompatibleClient(settings, model_info),
+            provider=cfg["provider"],
+            guard=scheduler.ResourceGuard.from_config(sc, disk_path=DATA_ROOT),
+        )
+        SUPERVISOR.start()
+        SUPERVISOR_ERROR = ""
+        return SUPERVISOR
+    except Exception as error:
+        SUPERVISOR = None
+        SUPERVISOR_ERROR = f"Parallel runs are unavailable: {error}"
+        return None
+
+
+def supervisor_status():
+    if SUPERVISOR is None:
+        return {"enabled": False, "error": SUPERVISOR_ERROR or None}
+    return SUPERVISOR.status()
+
+
+def supervisor_action(path, data):
+    if SUPERVISOR is None:
+        raise ValueError(
+            "Parallel runs are not enabled. Set scheduler.enabled and "
+            "scheduler.multi_agent.enabled, then restart (see docs/multi-agent.md)."
+        )
+    if path == "/api/supervisor/start":
+        unknown = set(data) - {"objective", "target", "policy", "mode", "review", "hours", "backlog"}
+        if unknown:
+            raise ValueError(f"Unknown parallel run fields: {sorted(unknown)}")
+        for name in ("objective", "target", "policy", "mode"):
+            if data.get(name) is not None and not isinstance(data[name], str):
+                raise ValueError(f"{name} must be text.")
+        if data.get("review") is not None and not isinstance(data["review"], bool):
+            raise ValueError("review must be true or false.")
+        if data.get("backlog") is not None and not isinstance(data["backlog"], list):
+            raise ValueError("backlog must be a list of items.")
+        return SUPERVISOR.submit_run(
+            data.get("objective", ""),
+            target=(data.get("target") or "").strip() or None,
+            policy=data.get("policy") or supervision.ISOLATED,
+            mode=data.get("mode") or "plan",
+            review=data.get("review"),
+            hours=task_hours(data.get("hours", 1)),
+            backlog=data.get("backlog"),
+        )
+    if path == "/api/supervisor/cancel":
+        if set(data) == {"run_id"}:
+            return SUPERVISOR.cancel_run(data["run_id"])
+        if set(data) == {"job_id"}:
+            return SUPERVISOR.cancel_job(data["job_id"])
+        raise ValueError("Provide either run_id or job_id.")
+    if path == "/api/supervisor/clear-provider":
+        if set(data) != {"provider"}:
+            raise ValueError("Provide the provider name.")
+        return {"cleared": SUPERVISOR.clear_provider_block(data["provider"])}
+    raise ValueError("Unknown action.")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1149,6 +1243,15 @@ class Handler(BaseHTTPRequestHandler):
                     "active": ACTIVE.name if ACTIVE else None,
                 },
             )
+        elif url.path == "/api/supervisor":
+            self.send(200, supervisor_status())
+        elif url.path.startswith("/api/supervisor/run/"):
+            try:
+                if SUPERVISOR is None:
+                    raise ValueError("Parallel runs are not enabled.")
+                self.send(200, SUPERVISOR.run_detail(url.path.rsplit("/", 1)[-1]))
+            except ValueError as error:
+                self.send(404, {"error": str(error)})
         elif url.path == "/api/health":
             self.send(
                 200,
@@ -1212,6 +1315,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Request must contain a JSON object.")
             if self.path == "/api/setup":
                 self.send(200, save_connection(data))
+                return
+            if self.path.startswith("/api/supervisor/"):
+                self.send(200, supervisor_action(self.path, data))
                 return
             for route, field in (("/api/start", "task"), ("/api/followup", "text")):
                 if self.path == route and not isinstance(data.get(field, ""), str):
@@ -1385,6 +1491,8 @@ def main():
         DATA_ROOT / "State/chat-server.json",
         {"pid": os.getpid(), "url": ORIGIN, "started": time.time()},
     )
+    # Before any legacy task asks for the PC lease (see start_supervisor).
+    start_supervisor()
     # Restart an interrupted task, never a completed/blocked/paused task.
     for meta in list_tasks():
         if (
@@ -1409,7 +1517,12 @@ def main():
             break
     if "--no-browser" not in sys.argv:
         os.startfile(ORIGIN)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        if SUPERVISOR is not None:
+            # Running jobs are interrupted and requeued, never marked as user-cancelled.
+            SUPERVISOR.shutdown()
 
 
 if __name__ == "__main__":

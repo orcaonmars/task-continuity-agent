@@ -1,4 +1,14 @@
-# Release status — v1.0.3
+# Release status — v2.0.0-rc.1
+
+This is an opt-in Windows source release candidate, not a full production certification. The existing single-agent experience remains the default. See [multi-agent documentation](docs/multi-agent.md) and [scheduler documentation](docs/scheduler.md) for supported behavior, authority boundaries, and limitations.
+
+The candidate passed local Python regression tests, Node interface checks, bug-focused static analysis, dependency consistency, PowerShell parsing, public-source checks, and packaging validation on the maintainer's Windows PC. Tests use scripted model replies and local simulated servers, not live provider quotas or production credentials. The new multi-agent mode has not been certified by a live overnight endurance run; hosted GitHub Actions results and provider-specific behavior must be checked separately.
+
+Source ZIP: `dist/task-continuity-agent-2.0.0-rc.1.zip`. Build from reviewed source with `scripts/build.ps1`; the checksum and manifest are in `dist`.
+
+---
+
+## Historical release status — v1.0.3
 
 Windows source release, refined locally on 2026-11-08. Repository: [orcaonmars/task-continuity-agent](https://github.com/orcaonmars/task-continuity-agent). Hosted results are recorded in [Actions](https://github.com/orcaonmars/task-continuity-agent/actions/workflows/validate.yml). The [November audit](docs/audit-2026-11.md) records the verification history.
 

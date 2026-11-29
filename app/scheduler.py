@@ -522,6 +522,20 @@ DEFAULT_SCHEDULER = {
         "max_cpu_percent": 95,
     },
     "providers": {},
+    # Phase 2: opt-in role-aware workers (see supervision.py). Requires enabled=true.
+    "multi_agent": {
+        "enabled": False,
+        "max_subtasks": 6,
+        "max_steps": 24,
+        "job_timeout_seconds": 1800,
+        "review": True,
+        "max_active_runs": 4,
+        # Phase 3: bounded review -> repair cycles per subtask (0 = review only).
+        "max_repair_cycles": 0,
+        # Phase 3: explicit user backlog runs (mode "backlog").
+        "max_backlog_items": 24,
+        "backlog_window": 2,
+    },
 }
 _CREDENTIAL_FIELDS = {
     "api_key",
@@ -637,6 +651,36 @@ def validate_scheduler_config(raw=None, default_provider=None) -> dict:
         if _PROVIDER_NAME.fullmatch(default_provider):
             normalized.setdefault(default_provider, {"max_concurrency": 1, "allowed": True})
     cfg["providers"] = normalized
+
+    agents = cfg["multi_agent"]
+    if not isinstance(agents, dict):
+        raise ValueError("scheduler.multi_agent must be an object.")
+    if set(agents) & _CREDENTIAL_FIELDS:
+        raise ValueError("scheduler.multi_agent must not contain credentials or accounts.")
+    unknown = set(agents) - set(DEFAULT_SCHEDULER["multi_agent"])
+    if unknown:
+        raise ValueError(f"Unknown scheduler.multi_agent settings: {sorted(unknown)}")
+    agents = {**DEFAULT_SCHEDULER["multi_agent"], **agents}
+    for name in ("enabled", "review"):
+        if not isinstance(agents[name], bool):
+            raise ValueError(f"scheduler.multi_agent.{name} must be true or false.")
+    cfg["multi_agent"] = {
+        "enabled": agents["enabled"],
+        "review": agents["review"],
+        "max_subtasks": _int_range(agents["max_subtasks"], 1, 12, "scheduler.multi_agent.max_subtasks"),
+        "max_steps": _int_range(agents["max_steps"], 4, 200, "scheduler.multi_agent.max_steps"),
+        "job_timeout_seconds": _int_range(
+            agents["job_timeout_seconds"], 60, 86400, "scheduler.multi_agent.job_timeout_seconds"
+        ),
+        "max_active_runs": _int_range(agents["max_active_runs"], 1, 32, "scheduler.multi_agent.max_active_runs"),
+        "max_repair_cycles": _int_range(
+            agents["max_repair_cycles"], 0, 3, "scheduler.multi_agent.max_repair_cycles"
+        ),
+        "max_backlog_items": _int_range(
+            agents["max_backlog_items"], 1, 100, "scheduler.multi_agent.max_backlog_items"
+        ),
+        "backlog_window": _int_range(agents["backlog_window"], 1, 8, "scheduler.multi_agent.backlog_window"),
+    }
     return cfg
 
 
@@ -1075,6 +1119,64 @@ class JobStore:
             row = conn.execute("SELECT * FROM providers WHERE name=?", (str(name).lower(),)).fetchone()
             return dict(row) if row else None
 
+    def provider_statuses(self) -> list[dict]:
+        with self._tx(write=False) as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM providers ORDER BY name")]
+
+    def state_counts(self) -> dict:
+        with self._tx(write=False) as conn:
+            return {
+                r["state"]: int(r["n"])
+                for r in conn.execute("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state")
+            }
+
+    def job_summaries(self, prefix, limit=500) -> list[dict]:
+        """Jobs whose explicit ID starts with ``prefix`` (payload, result, deps parsed)."""
+        prefix = str(prefix)
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", prefix):
+            raise ValueError("Invalid job ID prefix.")
+        limit = _int_range(limit, 1, 10000, "limit")
+        pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                """SELECT id, kind, state, priority, provider, workspace, payload, deadline,
+                       attempt_count, max_attempts, created_at, updated_at, finished_at,
+                       lease_owner, lease_expires_at, cancel_requested, cancel_reason,
+                       last_error, last_error_category, result
+                   FROM jobs WHERE id LIKE ? ESCAPE '\\' ORDER BY created_at, id LIMIT ?""",
+                (pattern, limit),
+            ).fetchall()
+            deps: dict = {}
+            for r in conn.execute(
+                "SELECT job_id, depends_on FROM job_deps WHERE job_id LIKE ? ESCAPE '\\' "
+                "ORDER BY depends_on",
+                (pattern,),
+            ):
+                deps.setdefault(r["job_id"], []).append(r["depends_on"])
+        output = []
+        for row in rows:
+            data = dict(row)
+            data["payload"] = json.loads(data["payload"])
+            data["result"] = json.loads(data["result"]) if data["result"] else None
+            data["cancel_requested"] = bool(data["cancel_requested"])
+            data["depends_on"] = deps.get(data["id"], [])
+            output.append(data)
+        return output
+
+    def cancel_queued(self, kind, reason="Cancelled by request.") -> int:
+        """Cancel every queued job of ``kind`` (e.g. legacy leases left by a dead process)."""
+        now = self.clock()
+        with self._tx() as conn:
+            rows = conn.execute("SELECT * FROM jobs WHERE state='queued' AND kind=?", (str(kind),)).fetchall()
+            for row in rows:
+                self._finish(conn, row, CANCELLED, now, error=str(reason)[:2000], category=CANCELLED_FAILURE)
+                conn.execute(
+                    "UPDATE jobs SET cancel_requested=1, cancel_reason=? WHERE id=?",
+                    (str(reason)[:500], row["id"]),
+                )
+            self._propagate_blocked(conn, now)
+            return len(rows)
+
     def seconds_until_next_event(self) -> float | None:
         """Time until a timer-driven change could make work claimable (or None)."""
         now = self.clock()
@@ -1268,8 +1370,10 @@ class JobStore:
         worker = str(worker)
         if not worker or len(worker) > 200:
             raise ValueError("worker must be a short identifier.")
-        now = self.clock()
         with self._tx() as conn:
+            # Sample only after acquiring the write transaction: otherwise a
+            # waiting claimant can appear to start before its predecessor ended.
+            now = self.clock()
             self._reconcile(conn, now)
             if not admit:
                 return None
@@ -1290,18 +1394,15 @@ class JobStore:
             ).fetchall()
             for row in candidates:
                 claims = json.loads(row["claims"])
+                unconfined = any(item["key"] == GLOBAL for item in claims)
                 conflicted = any(
                     claims_conflict(mine, theirs) for mine in claims for theirs in active
                 )
-                if conflicted and any(item["key"] == GLOBAL for item in claims):
+                if conflicted and unconfined:
                     # Drain: a waiting unconfined job (including the legacy actor,
                     # whichever worker will run it) stops lower-priority admissions.
                     break
                 if conflicted:
-                    continue
-                if kinds is not None and row["kind"] not in kinds:
-                    continue
-                if job_ids is not None and row["id"] not in job_ids:
                     continue
                 provider = row["provider"]
                 if provider:
@@ -1314,6 +1415,16 @@ class JobStore:
                         or provider_running[provider] >= status["current_limit"]
                     ):
                         continue
+                if (kinds is not None and row["kind"] not in kinds) or (
+                    job_ids is not None and row["id"] not in job_ids
+                ):
+                    if unconfined and kinds is not None and job_ids is None:
+                        # Reserved: an unconfined job that could start now belongs to
+                        # another worker (the legacy actor polls for its own job). A
+                        # kind-filtered dispatcher that is woken first must not take
+                        # lower-priority work, or the desktop lease could starve.
+                        break
+                    continue
                 return self._grant(conn, row, worker, now)
             return None
 
@@ -1350,12 +1461,12 @@ class JobStore:
             return HeartbeatResult(True, cancel, reason, expires)
 
     def complete(self, lease, result=None) -> str:
-        now = self.clock()
         try:
             result_text = _json(result)
         except (TypeError, ValueError) as error:
             raise ValueError("Job result must be finite JSON data.") from error
         with self._tx() as conn:
+            now = self.clock()
             row = self._held(conn, lease)
             # The immutable deadline is authoritative: late output is retained for
             # inspection but is not accepted as success.
@@ -1365,7 +1476,10 @@ class JobStore:
                 conn, row, state, now, result=result_text,
                 error=None if state == SUCCEEDED else "Completed after the deadline.",
             )
-            if row["provider"] and state == SUCCEEDED:
+            # A job that finished without sending a request (e.g. a skipped repair)
+            # says nothing about the provider and must not raise its limit.
+            idle = isinstance(result, dict) and result.get("provider_idle") is True
+            if row["provider"] and state == SUCCEEDED and not idle:
                 self._provider_success(conn, row["provider"], now)
             self._propagate_blocked(conn, now)
             return state
@@ -1684,6 +1798,7 @@ class Dispatcher:
         self.min_idle = float(min_idle_seconds)
         self.guard_retry = float(guard_retry_seconds)
         self.last_guard_reason = ""
+        self.last_round_at = None
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._lock = threading.Lock()
@@ -1696,6 +1811,26 @@ class Dispatcher:
 
     def wake(self):
         self._wake.set()
+
+    def interrupt(self, job_id) -> bool:
+        """Deliver a stop to a job running here now, without waiting for a heartbeat.
+
+        Call after ``store.cancel(job_id)`` so the durable request exists. The
+        executor still decides when it has stopped and acknowledges; claims stay
+        held until then.
+        """
+        with self._lock:
+            entry = self._active.get(str(job_id))
+        if entry is None:
+            return False
+        context = entry[1]
+        context.cancel_requested = True
+        context._signal.set()
+        return True
+
+    def running_job_ids(self) -> list[str]:
+        with self._lock:
+            return sorted(self._active)
 
     def dispatch_available(self) -> int:
         started = 0
@@ -1764,6 +1899,7 @@ class Dispatcher:
         """Dispatch until stopped. Sleeps until the next timer or a completion."""
         stop_event = stop_event or threading.Event()
         while not (stop_event.is_set() or self._stop.is_set()):
+            self.last_round_at = time.time()
             try:
                 self.dispatch_available()
             except sqlite3.OperationalError:
@@ -1867,25 +2003,34 @@ class LegacyActorLease:
         within ``lease_seconds``, so the default wait covers stale-lease recovery."""
         wait = self.store.lease_seconds * 2 + 5 if wait_seconds is None else float(wait_seconds)
         end = time.monotonic() + wait
-        while True:
-            if self._try_acquire():
-                if self.background:
-                    self._thread = threading.Thread(target=self._run, daemon=True, name="legacy-pc-lease")
-                    self._thread.start()
-                return True
-            remaining = end - time.monotonic()
-            if remaining <= 0 or (stop_event is not None and stop_event.is_set()):
-                break
-            pause = min(2.0, remaining)
-            if stop_event is not None:
-                stop_event.wait(pause)
-            else:
-                time.sleep(pause)
-        if self.job_id is not None:
+        try:
+            while True:
+                if self._try_acquire():
+                    if self.background:
+                        self._thread = threading.Thread(target=self._run, daemon=True, name="legacy-pc-lease")
+                        self._thread.start()
+                    return True
+                remaining = end - time.monotonic()
+                if remaining <= 0 or (stop_event is not None and stop_event.is_set()):
+                    break
+                pause = min(2.0, remaining)
+                if stop_event is not None:
+                    stop_event.wait(pause)
+                else:
+                    time.sleep(pause)
+        except BaseException:
+            # A queued legacy job reserves the PC against the dispatcher; never
+            # leave one behind when acquisition itself fails.
+            self._abandon_queued()
+            raise
+        self._abandon_queued()
+        return False
+
+    def _abandon_queued(self):
+        if self.job_id is not None and self.lease is None:
             with contextlib.suppress(SchedulerError, KeyError, sqlite3.Error):
                 self.store.cancel(self.job_id, "Legacy actor could not obtain the PC lease.")
             self.job_id = None
-        return False
 
     def holder(self):
         """Describe running jobs that block the legacy lease (for error messages)."""

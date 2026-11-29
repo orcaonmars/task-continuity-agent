@@ -73,6 +73,19 @@
     .setup input, .setup select { display: block; width: 100%; margin-top: 4px; padding: 8px; font: inherit; min-width: 0; border: 1px solid var(--line); border-radius: 5px; background: #fff; }
     .setup .model-field { grid-column: 1 / -1; }
     #setup-message { margin: 8px 0 0; overflow-wrap: anywhere; }
+    .setup label.stacked { display: block; }
+    .setup textarea { display: block; min-height: 70px; margin-top: 4px; border: 1px solid var(--line); border-radius: 5px; background: #fff; padding: 8px; }
+    .setup label.check { display: flex; gap: 6px; margin: 0 0 10px; }
+    .setup input[type="checkbox"] { display: inline-block; width: auto; margin: 0; }
+    #run-message { margin: 8px 0 0; overflow-wrap: anywhere; }
+    #runs-health { margin: 0 0 6px; }
+    .run { border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
+    .run-head { display: flex; gap: 10px; align-items: center; }
+    .run-head strong { flex: 1; font-weight: 600; }
+    .run-status { font-size: 10px; text-transform: capitalize; padding: 2px 6px; border: 1px solid #d9d9d9; border-radius: 4px; }
+    .job { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; padding: 4px 0 0 10px; }
+    .job .state { color: var(--muted); }
+    .run button, #runs-providers button { font-size: 11px; padding: 4px 8px; }
     #timing { margin-top: 14px; font-size: 11px; }
     #timing:empty { display: none; }
     #outputs:empty { display: none; }
@@ -210,6 +223,27 @@
         </form>
       </div>
     </details>
+    <details id="runs-panel" class="setup runs" hidden>
+      <summary>Parallel runs <span id="runs-summary" class="hint"></span></summary>
+      <div class="setup-body">
+        <p class="hint">Planner, worker and independent reviewer roles run as separate jobs. Workers use file tools only and never control the screen; a desktop task always runs alone.</p>
+        <p id="runs-health" class="hint" role="status" aria-live="polite"></p>
+        <div id="runs-providers" class="bar"></div>
+        <form id="run-form">
+          <label for="run-objective" class="stacked">Objective<textarea id="run-objective" placeholder="What the run should produce, and how to check it…"></textarea></label>
+          <div class="setup-fields">
+            <label for="run-policy">Workspace policy<select id="run-policy"><option value="isolated">Isolated: private folders only</option><option value="read_only">Read a target folder, never modify it</option><option value="exclusive_write">Write a target folder, one writer at a time</option></select></label>
+            <label for="run-target">Target folder<input id="run-target" type="text" placeholder="Absolute folder path (not used by isolated runs)"></label>
+            <label for="run-mode">Mode<select id="run-mode"><option value="plan">Plan subtasks, then run them</option><option value="direct">One worker for the whole objective</option></select></label>
+            <label for="run-hours">Time limit (hours)<input id="run-hours" type="number" value="1" min="0.1" max="72" step="0.1"></label>
+          </div>
+          <label for="run-review" class="check"><input id="run-review" type="checkbox" checked> Independent review of each result</label>
+          <button type="submit" id="run-start">Start parallel run</button>
+          <p id="run-message" role="status" aria-live="polite"></p>
+        </form>
+        <div id="runs-list"></div>
+      </div>
+    </details>
     <div id="notice" role="status" aria-live="polite"></div>
     <div id="timing" class="hint"></div>
     <div id="outputs" class="bar"></div>
@@ -264,6 +298,8 @@
     let selectionVersion = 0;
     let setupLoaded = false;
     let setupRequested = false;
+    let lastRuns = '';
+    const ACTIVE_RUN = ['starting', 'queued', 'running'];
 
     const $ = (id) => document.getElementById(id);
 
@@ -672,6 +708,7 @@
         }
 
         renderTasks(state.tasks || []);
+        await refreshRuns();
         await renderSelectedTask();
       } catch (error) {
         $('status').dataset.state = 'offline';
@@ -687,8 +724,8 @@
       }
     }
 
-    function readHours() {
-      const hours = Number($('hours').value);
+    function readHours(input = $('hours')) {
+      const hours = Number(input.value);
       if (!Number.isFinite(hours) || hours < 0.1 || hours > 72) {
         throw new Error('Choose a time budget from 0.1 to 72 hours.');
       }
@@ -743,6 +780,197 @@
       }
     }
 
+    function smallButton(text, onclick, title = '') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = text;
+      button.title = title;
+      button.onclick = onclick;
+      return button;
+    }
+
+    function renderRuns(state) {
+      const encoded = JSON.stringify([state.health, state.providers, state.runs]);
+      if (encoded === lastRuns) return;
+      lastRuns = encoded;
+      const health = state.health || {};
+      const runs = Array.isArray(state.runs) ? state.runs : [];
+      const parts = [
+        health.dispatcher_alive ? 'Dispatcher running' : 'Dispatcher stopped',
+        (health.running || 0) + ' running · ' + (health.queued || 0) + ' queued · up to ' +
+          (health.max_parallel || 0) + ' at once',
+      ];
+      if (health.desktop_lease_held) parts.push('a desktop task holds exclusive PC control, so parallel jobs wait');
+      if (health.guard_reason) parts.push('new jobs paused: ' + health.guard_reason);
+      if (health.last_error) parts.push('last error: ' + health.last_error);
+      $('runs-health').textContent = parts.join(' · ');
+      const active = runs.filter((run) => ACTIVE_RUN.includes(run.status)).length;
+      $('runs-summary').textContent = active ? '· ' + active + ' active' : '';
+
+      $('runs-providers').replaceChildren();
+      for (const provider of Array.isArray(state.providers) ? state.providers : []) {
+        const item = document.createElement('span');
+        item.className = 'hint';
+        let text = provider.name + ': ' + provider.current_limit + ' of ' + provider.max_concurrency + ' concurrent';
+        if (!provider.allowed) text += ' · not allowed';
+        if (provider.cooldown_seconds > 0) text += ' · cooling down ' + Math.ceil(provider.cooldown_seconds) + 's';
+        if (provider.blocked) text += ' · blocked: ' + provider.blocked;
+        item.textContent = text;
+        $('runs-providers').append(item);
+        if (provider.blocked) {
+          $('runs-providers').append(smallButton(
+            'Clear ' + provider.name + ' block',
+            () => runControl('/api/supervisor/clear-provider', { provider: provider.name }),
+            'Use after fixing the account, credit or permission problem. Cooldowns still apply.',
+          ));
+        }
+      }
+
+      $('runs-list').replaceChildren();
+      if (!runs.length) {
+        const empty = document.createElement('p');
+        empty.className = 'hint';
+        empty.textContent = 'No parallel runs yet.';
+        $('runs-list').append(empty);
+      }
+      for (const run of runs) {
+        const box = document.createElement('div');
+        box.className = 'run';
+        const head = document.createElement('div');
+        head.className = 'run-head';
+        const title = document.createElement('strong');
+        title.textContent = String(run.objective || 'Parallel run').slice(0, 120);
+        title.title = String(run.objective || '');
+        const status = document.createElement('span');
+        status.className = 'run-status';
+        status.textContent = String(run.status || 'unknown').replaceAll('_', ' ');
+        head.append(title, status);
+        if (ACTIVE_RUN.includes(run.status)) {
+          head.append(smallButton('Cancel run', () => runControl('/api/supervisor/cancel', { run_id: run.id }),
+            'Stop every job in this run. Saved files are kept.'));
+        }
+        box.append(head);
+        const meta = document.createElement('div');
+        meta.className = 'hint';
+        const progress = run.progress || null;
+        const usage = run.usage || null;
+        meta.textContent = [
+          String(run.policy || '').replaceAll('_', ' '),
+          run.target || '',
+          run.mode === 'direct' ? 'single worker' : run.mode === 'backlog' ? 'explicit backlog' : 'planned',
+          run.review ? 'reviewed' : 'not reviewed',
+          run.repair_cycles ? 'up to ' + run.repair_cycles + ' repair cycle(s)' : '',
+          progress ? progress.finished + ' of ' + progress.jobs + ' jobs finished' : '',
+          progress && typeof progress.accepted === 'number'
+            ? progress.accepted + ' accepted · ' + progress.rejected + ' not accepted' : '',
+          progress && progress.stale_reviews ? progress.stale_reviews + ' stale review(s)' : '',
+          progress && progress.duplicate_submissions ? progress.duplicate_submissions + ' duplicate submission(s)' : '',
+          usage && usage.requests
+            ? usage.requests + ' model request(s) · ' + (usage.total_tokens == null
+              ? 'tokens not reported'
+              : usage.total_tokens + ' tokens' + (usage.complete ? '' : ' (partial)')) : '',
+          run.report ? 'report: ' + run.report : '',
+        ].filter(Boolean).join(' · ');
+        box.append(meta);
+        for (const job of Array.isArray(run.jobs) ? run.jobs : []) {
+          const row = document.createElement('div');
+          row.className = 'job';
+          const label = document.createElement('span');
+          label.textContent = job.role + (job.sid ? ' ' + job.sid : '') + ' · ' + String(job.title || '').slice(0, 80);
+          const state = document.createElement('span');
+          state.className = 'state';
+          let stateText = String(job.state || '');
+          if (job.cancel_requested && job.state === 'running') stateText += ' (stopping)';
+          if (job.skipped) stateText += ' · skipped (no repair needed)';
+          else if (job.role === 'reviewer' && typeof job.passed === 'boolean') {
+            stateText += job.passed ? ' · passed' : ' · not passed';
+            if (job.deterministic) stateText += ' (file check)';
+          }
+          if (job.result_status === 'blocked') stateText += ' · worker reported a blocker';
+          if (job.attempts > 1) stateText += ' · attempt ' + job.attempts + ' of ' + job.max_attempts;
+          state.textContent = stateText;
+          row.append(label, state);
+          if (job.error) {
+            const error = document.createElement('span');
+            error.className = 'hint';
+            error.textContent = String(job.error).slice(0, 300);
+            row.append(error);
+          }
+          if (['queued', 'running'].includes(job.state) && !job.cancel_requested) {
+            row.append(smallButton('Stop', () => runControl('/api/supervisor/cancel', { job_id: job.id }),
+              'Stop only this job. Jobs that depend on it are blocked.'));
+          }
+          box.append(row);
+        }
+        $('runs-list').append(box);
+      }
+    }
+
+    async function refreshRuns() {
+      try {
+        const state = await api('/api/supervisor');
+        const enabled = state.enabled === true;
+        $('runs-panel').hidden = !enabled;
+        if (!enabled) {
+          lastRuns = '';
+          return;
+        }
+        renderRuns(state);
+      } catch (error) {
+        $('runs-health').textContent = 'Parallel run status unavailable: ' + error.message;
+      }
+    }
+
+    async function runControl(path, body) {
+      try {
+        await api(path, body);
+        $('run-message').textContent = '';
+        lastRuns = '';
+        await refreshRuns();
+      } catch (error) {
+        $('run-message').textContent = error.message;
+      }
+    }
+
+    async function startRun() {
+      if ($('run-start').disabled) return;
+      const objective = $('run-objective').value.trim();
+      if (!objective) {
+        $('run-message').textContent = 'Describe the objective for the parallel run.';
+        return;
+      }
+      let hours;
+      try {
+        hours = readHours($('run-hours'));
+      } catch (error) {
+        $('run-message').textContent = error.message;
+        return;
+      }
+      $('run-start').disabled = true;
+      $('run-start').setAttribute('aria-busy', 'true');
+      try {
+        const result = await api('/api/supervisor/start', {
+          objective,
+          target: $('run-target').value.trim(),
+          policy: $('run-policy').value,
+          mode: $('run-mode').value,
+          review: Boolean($('run-review').checked),
+          hours,
+        });
+        $('run-objective').value = '';
+        $('run-message').textContent = result.deduplicated
+          ? 'An identical run is already active; it is shown below.'
+          : 'Parallel run started.';
+        lastRuns = '';
+        await refreshRuns();
+      } catch (error) {
+        $('run-message').textContent = error.message;
+      } finally {
+        $('run-start').disabled = false;
+        $('run-start').setAttribute('aria-busy', 'false');
+      }
+    }
+
     async function action(name) {
       if (!selected) {
         $('notice').textContent = 'Select a task first.';
@@ -768,6 +996,7 @@
       try { await loadSetup(); } catch (error) { $('setup-message').textContent = error.message; }
     };
     $('setup-form').onsubmit = (event) => { event.preventDefault(); saveSetup(); };
+    $('run-form').onsubmit = (event) => { event.preventDefault(); startRun(); };
     $('open-folder').onclick = () => action('folder');
     $('send').onclick = send;
     const savedHours = Number(saved(HOURS_KEY));

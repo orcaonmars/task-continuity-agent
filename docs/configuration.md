@@ -47,6 +47,8 @@ Rotation retains a small number of previous logs. Live Blender uses an independe
 
 ## Scheduler (experimental, off by default)
 
-An optional `scheduler` object enables the durable job registry in `data/State/scheduler.sqlite3`. It is not in `config.example.json`, and leaving it out keeps the single-agent behavior unchanged. When enabled, each legacy task session holds an exclusive PC-input lease in that database. Parallel model work is not available yet. See [scheduler](scheduler.md) for the settings, policies and current limits.
+An optional `scheduler` object enables the durable job registry in `data/State/scheduler.sqlite3`. It is not in `config.example.json`, and leaving it out keeps the single-agent behavior unchanged. When enabled, each legacy task session holds an exclusive PC-input lease in that database. See [scheduler](scheduler.md) for the settings, policies and current limits. Adding `"multi_agent": {"enabled": true}` inside it enables **Parallel runs**: planner, worker and reviewer jobs with file tools only, run under explicit workspace policies. See [parallel runs](multi-agent.md). Restart the agent after changing either setting.
 
 The interface uses loopback `ui_port: 8765`; select another port if occupied. The browser defaults to installed Chrome; `browser_channel: "msedge"` selects Edge. See [Blender setup](blender.md) for `blender_exe`, the optional live bridge, and `blender_port`.
+
+For the 2.0 preview, the optional multi-agent settings max_repair_cycles (0–3; default 0), max_backlog_items (1–100; default 24), and backlog_window (1–8; default 2) configure bounded repair and explicit backlog execution. See [parallel runs](multi-agent.md) for the authenticated backlog API and workspace restrictions.
